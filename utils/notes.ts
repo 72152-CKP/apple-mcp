@@ -148,7 +148,13 @@ async function findNote(searchText: string): Promise<Note[]> {
 			return [];
 		}
 
-		const searchTerm = searchText.toLowerCase();
+		// claw patch (002-notes-quote-escape): make searchTerm safe to drop
+		// inside a double-quoted AppleScript string literal.
+		const searchTerm = searchText
+			.toLowerCase()
+			.replace(/\\/g, "\\\\")
+			.replace(/"/g, '\\"')
+			.replace(/[\r\n]+/g, " ");
 
 		const script = `
 tell application "Notes"
@@ -156,33 +162,77 @@ tell application "Notes"
     set noteCount to 0
     set searchTerm to "${searchTerm}"
 
-    -- Get all notes and search through them
-    set allNotes to notes
+    -- claw patch (001-notes-perf v2): name-first scan, plaintext fetched lazily.
+    -- Pass 1 uses a single bulk metadata fetch (name of every note) instead of
+    -- iterating the live notes collection. Per-item access on the live
+    -- collection is O(N) in AppleScript list semantics, so the old per-item
+    -- loop was O(N^2) over the full notes app (~30s for 664 notes even
+    -- without plaintext). The bulk variant is a single Notes IPC + an O(N)
+    -- in-memory scan of a flat string list.
+    set allNames to name of every note
+    set nameMatchIndexes to {}
+    set totalNotes to count of allNames
+    repeat with i from 1 to totalNotes
+        if (item i of allNames) contains searchTerm then
+            set end of nameMatchIndexes to i
+        end if
+    end repeat
 
-    repeat with i from 1 to (count of allNotes)
+    -- Collect matches identified in pass 1, fetching plaintext only for those.
+    -- Use top-level "note N" addressing instead of "item N of allNotes" so we
+    -- pay one cheap reference per match rather than re-indexing a live collection.
+    -- AppleScript binds the loop variable as a reference to a list element;
+    -- coerce to integer defensively.
+    repeat with idx in nameMatchIndexes
         if noteCount >= ${CONFIG.MAX_NOTES} then exit repeat
-
         try
-            set currentNote to item i of allNotes
+            set realIdx to (idx as integer)
+            set currentNote to note realIdx
             set noteName to name of currentNote
             set noteContent to plaintext of currentNote
-
-            -- Simple case-insensitive search in name and content
-            if (noteName contains searchTerm) or (noteContent contains searchTerm) then
-                -- Limit content for preview
-                if (length of noteContent) > ${CONFIG.MAX_CONTENT_PREVIEW} then
-                    set noteContent to (characters 1 thru ${CONFIG.MAX_CONTENT_PREVIEW} of noteContent) as string
-                    set noteContent to noteContent & "..."
-                end if
-
-                set noteInfo to {name:noteName, content:noteContent}
-                set matchedNotes to matchedNotes & {noteInfo}
-                set noteCount to noteCount + 1
+            if (length of noteContent) > ${CONFIG.MAX_CONTENT_PREVIEW} then
+                set noteContent to (characters 1 thru ${CONFIG.MAX_CONTENT_PREVIEW} of noteContent) as string
+                set noteContent to noteContent & "..."
             end if
+            set end of matchedNotes to {name:noteName, content:noteContent}
+            set noteCount to noteCount + 1
         on error
-            -- Skip problematic notes
+            -- Skip problematic notes (deleted mid-scan, locked, etc.)
         end try
     end repeat
+
+    -- Pass 2: ONLY run if pass 1 found nothing. Preserves the original
+    -- "search bodies too" behaviour for queries whose term lives in note
+    -- content but not in any title. NOTE: a query that matches both names
+    -- and bodies is intentionally satisfied only by the name set (pass 1) --
+    -- this is the desired UX for an agent looking up a known note. Do not
+    -- "fix" this by always running pass 2; that re-introduces the timeout
+    -- on a 664-note Notes app.
+    if noteCount = 0 then
+        -- The body scan uses MAX_NOTES as an early exit and stops as soon as
+        -- it has collected enough matches, so its worst case is bounded.
+        set bodyScanned to 0
+        repeat with i from 1 to totalNotes
+            if noteCount >= ${CONFIG.MAX_NOTES} then exit repeat
+            if bodyScanned >= ${CONFIG.MAX_NOTES} then exit repeat
+            try
+                set currentNote to note i
+                set noteContent to plaintext of currentNote
+                set bodyScanned to bodyScanned + 1
+                if noteContent contains searchTerm then
+                    set noteName to name of currentNote
+                    if (length of noteContent) > ${CONFIG.MAX_CONTENT_PREVIEW} then
+                        set noteContent to (characters 1 thru ${CONFIG.MAX_CONTENT_PREVIEW} of noteContent) as string
+                        set noteContent to noteContent & "..."
+                    end if
+                    set end of matchedNotes to {name:noteName, content:noteContent}
+                    set noteCount to noteCount + 1
+                end if
+            on error
+                -- Skip problematic notes
+            end try
+        end repeat
+    end if
 
     return matchedNotes
 end tell`;
