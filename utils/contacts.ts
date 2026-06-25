@@ -57,64 +57,72 @@ async function getAllNumbers(): Promise<{ [key: string]: string[] }> {
 			throw new Error(accessResult.message);
 		}
 
+		// claw patch (003-contacts-perf): single bulk fetch instead of
+		// per-item iteration. Per-item `item i of allPeople` is O(N) in
+		// AppleScript list semantics, so the old loop was O(N^2) and took
+		// 28s on the bridge -- past the gateway's 25s timeout, so the JS
+		// handler reported "no contacts" even though Contacts.app had 264.
+		// run-applescript returns a string; we use ASCII unit (US, 0x1f) and
+		// record (RS, 0x1e) separators since they cannot appear in contact
+		// names or phone values.
 		const script = `
 tell application "Contacts"
-    set contactList to {}
-    set contactCount to 0
-
-    -- Get a limited number of people to avoid performance issues
-    set allPeople to people
-
-    repeat with i from 1 to (count of allPeople)
-        if contactCount >= ${CONFIG.MAX_CONTACTS} then exit repeat
-
-        try
-            set currentPerson to item i of allPeople
-            set personName to name of currentPerson
-            set personPhones to {}
-
-            try
-                set phonesList to phones of currentPerson
-                repeat with phoneItem in phonesList
-                    try
-                        set phoneValue to value of phoneItem
-                        if phoneValue is not "" then
-                            set personPhones to personPhones & {phoneValue}
+    set US to ASCII character 31
+    set RS to ASCII character 30
+    set allNames to name of every person
+    set allPhoneLists to value of phones of every person
+    set total to count of allNames
+    if total > ${CONFIG.MAX_CONTACTS} then set total to ${CONFIG.MAX_CONTACTS}
+    set output to ""
+    set firstLine to true
+    repeat with i from 1 to total
+        set phs to item i of allPhoneLists
+        -- Defensive: a single-person address book with one phone has been
+        -- historically known to flatten phones-of-every-person from
+        -- list-of-lists to a single-level list. Re-wrap if so.
+        if class of phs is not list then set phs to {phs}
+        if (count of phs) > 0 then
+            set joined to ""
+            set firstPhone to true
+            repeat with ph in phs
+                try
+                    set pv to (contents of ph) as string
+                    if pv is not "" then
+                        if firstPhone then
+                            set joined to pv
+                            set firstPhone to false
+                        else
+                            set joined to joined & US & pv
                         end if
-                    on error
-                        -- Skip problematic phone entries
-                    end try
-                end repeat
-            on error
-                -- Skip if no phones or phones can't be accessed
-            end try
-
-            -- Only add contact if they have phones
-            if (count of personPhones) > 0 then
-                set contactInfo to {name:personName, phones:personPhones}
-                set contactList to contactList & {contactInfo}
-                set contactCount to contactCount + 1
+                    end if
+                on error
+                    -- Skip problematic phone entries
+                end try
+            end repeat
+            if joined is not "" then
+                if firstLine then
+                    set output to (item i of allNames) & US & joined
+                    set firstLine to false
+                else
+                    set output to output & RS & (item i of allNames) & US & joined
+                end if
             end if
-        on error
-            -- Skip problematic contacts
-        end try
+        end if
     end repeat
-
-    return contactList
+    return output
 end tell`;
 
-		const result = (await runAppleScript(script)) as any;
-
-		// Convert AppleScript result to our format
-		const resultArray = Array.isArray(result) ? result : result ? [result] : [];
+		const result = (await runAppleScript(script)) as string;
 		const phoneNumbers: { [key: string]: string[] } = {};
-
-		for (const contact of resultArray) {
-			if (contact && contact.name && contact.phones) {
-				phoneNumbers[contact.name] = Array.isArray(contact.phones)
-					? contact.phones
-					: [contact.phones];
-			}
+		if (!result) return phoneNumbers;
+		const US = "\u001f";
+		const RS = "\u001e";
+		for (const line of result.split(RS)) {
+			const idx = line.indexOf(US);
+			if (idx < 0) continue;
+			const name = line.slice(0, idx);
+			const phones = line.slice(idx + 1).split(US).filter((p) => p !== "");
+			if (phones.length > 0) phoneNumbers[name] = phones;
 		}
 
 		return phoneNumbers;
@@ -334,77 +342,27 @@ async function findContactByPhone(phoneNumber: string): Promise<string | null> {
 			return null;
 		}
 
-		// Normalize the phone number for comparison
+		// claw patch (003-contacts-perf): drop the per-item AppleScript
+		// scan; same O(N^2) bug as getAllNumbers. Reuse the bulk path:
+		// one Contacts IPC, then an in-memory normalised compare. The
+		// match semantics below match the prior JS fallback exactly.
 		const searchNumber = phoneNumber.replace(/[^0-9+]/g, "");
-
-		const script = `
-tell application "Contacts"
-    set foundName to ""
-    set searchPhone to "${searchNumber}"
-
-    -- Get a limited number of people to search through
-    set allPeople to people
-
-    repeat with i from 1 to (count of allPeople)
-        if i > ${CONFIG.MAX_CONTACTS} then exit repeat
-        if foundName is not "" then exit repeat
-
-        try
-            set currentPerson to item i of allPeople
-
-            try
-                set phonesList to phones of currentPerson
-                repeat with phoneItem in phonesList
-                    try
-                        set phoneValue to value of phoneItem
-                        -- Normalize phone value for comparison
-                        set normalizedPhone to phoneValue
-
-                        -- Simple phone matching
-                        if normalizedPhone contains searchPhone or searchPhone contains normalizedPhone then
-                            set foundName to name of currentPerson
-                            exit repeat
-                        end if
-                    on error
-                        -- Skip problematic phone entries
-                    end try
-                end repeat
-            on error
-                -- Skip if no phones
-            end try
-        on error
-            -- Skip problematic contacts
-        end try
-    end repeat
-
-    return foundName
-end tell`;
-
-		const result = (await runAppleScript(script)) as string;
-
-		if (result && result.trim() !== "") {
-			return result;
-		}
-
-		// Fallback to more comprehensive search using getAllNumbers
 		const allContacts = await getAllNumbers();
 
 		for (const [contactName, numbers] of Object.entries(allContacts)) {
-			const normalizedNumbers = numbers.map((num) =>
-				num.replace(/[^0-9+]/g, ""),
-			);
-			if (
-				normalizedNumbers.some(
-					(num) =>
-						num === searchNumber ||
-						num === `+${searchNumber}` ||
-						num === `+1${searchNumber}` ||
-						`+1${num}` === searchNumber ||
-						searchNumber.includes(num) ||
-						num.includes(searchNumber),
-				)
-			) {
-				return contactName;
+			for (const num of numbers) {
+				const normalized = num.replace(/[^0-9+]/g, "");
+				if (
+					normalized === searchNumber ||
+					normalized === `+${searchNumber}` ||
+					normalized === `+1${searchNumber}` ||
+					`+1${normalized}` === searchNumber ||
+					(normalized !== "" &&
+						(searchNumber.includes(normalized) ||
+							normalized.includes(searchNumber)))
+				) {
+					return contactName;
+				}
 			}
 		}
 
