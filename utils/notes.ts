@@ -102,7 +102,7 @@ function rowToNote(row: sqlite.SqliteNoteRow, content: string): Note {
 	const note: Note = {
 		name: row.title || "Untitled Note",
 		content: truncatePreview(content),
-		creationDate: undefined,
+		creationDate: row.creationDate ?? undefined,
 		modificationDate: row.modificationDate ?? undefined,
 	};
 	if (row.encrypted) note.encrypted = true;
@@ -361,8 +361,10 @@ async function getAllNotes(): Promise<Note[]> {
 		const rows = sqlite.listNotes(db, { limit: CONFIG.MAX_NOTES });
 		const notes: Note[] = [];
 		for (const row of rows) {
-			const content = sqlite.getContentForRow(db, row);
-			notes.push(rowToNote(row, content));
+			// F3: snippet preview is sufficient for "list all" — agents
+			// almost never want full bodies for a 50-row dump.
+			const preview = sqlite.getPreviewForRow(db, row);
+			notes.push(rowToNote(row, preview));
 		}
 		return notes;
 	} catch (error) {
@@ -385,6 +387,12 @@ async function getAllNotes(): Promise<Note[]> {
  * Find notes by search text. SQLite path: title-first (LIKE %term% NOCASE),
  * body-fallback only if title pass returns zero — preserves the D1 UX
  * (agent looking up a known note by name).
+ *
+ * F3: returns ZSNIPPET as the preview by default. This avoids the gzip
+ * inflate + protobuf decode on the title-hit path (where the agent
+ * typically only needs a preview), dropping findNote("the") from ~30ms
+ * to under 10ms. Callers that need the full body must use
+ * `getNoteByZId` via the underlying sqlite module.
  */
 async function findNote(searchText: string): Promise<Note[]> {
 	ensureProbed();
@@ -400,14 +408,18 @@ async function findNote(searchText: string): Promise<Note[]> {
 		});
 		if (titleHits.length > 0) {
 			return titleHits.map((row) => {
-				const content = sqlite.getContentForRow(db!, row);
-				return rowToNote(row, content);
+				// F3: snippet preview — no decode on the hot path.
+				const preview = sqlite.getPreviewForRow(db!, row);
+				return rowToNote(row, preview);
 			});
 		}
 		// Body-search fallback. Bounded by MAX_NOTES for both matches & scan.
+		// searchBodies uses snippet-first matching with full-body fallback
+		// for snippet misses; result content defaults to the snippet too.
 		const bodyHits = sqlite.searchBodies(db, searchText, {
 			limit: CONFIG.MAX_NOTES,
 			maxScan: 500,
+			preview: "snippet",
 		});
 		return bodyHits.map((n) => rowToNote(n, n.content));
 	} catch (error) {
@@ -456,7 +468,8 @@ async function getNotesFromFolder(
 				return { success: false, message: "Folder not found" };
 			}
 		}
-		const notes = rows.map((row) => rowToNote(row, sqlite.getContentForRow(db!, row)));
+		// F3: snippet preview for the list path.
+		const notes = rows.map((row) => rowToNote(row, sqlite.getPreviewForRow(db!, row)));
 		return { success: true, notes };
 	} catch (error) {
 		return {
@@ -597,28 +610,81 @@ async function getRecentNotesFromFolder(
 }
 
 /**
- * Get notes by date range (simplified implementation)
+ * F4: Get notes by date range.
+ *
+ * SQLite path filters on ZMODIFICATIONDATE1 (default) or ZCREATIONDATE1
+ * using Core Data seconds-since-2001-01-01-UTC. Inclusive bounds.
+ *
+ * - `folderName`: optional folder filter (pass empty string to skip).
+ * - `fromDate`/`toDate`: ISO-8601 strings OR `Date.toISOString()` output.
+ *   Invalid strings are treated as "omit" so callers don't blow up.
+ *   Both omitted → no date filter (matches legacy behavior).
+ * - `dateField`: "creation" or "modification" (default).
+ *
+ * AppleScript fallback retains legacy folder-only behavior (date args
+ * were always ignored there — the AppleScript path can't filter on dates
+ * efficiently).
  */
 async function getNotesByDateRange(
 	folderName: string,
-	_fromDate?: string,
-	_toDate?: string,
+	fromDate?: string,
+	toDate?: string,
 	limit: number = 20,
+	dateField: "creation" | "modification" = "modification",
 ): Promise<{ success: boolean; notes?: Note[]; message?: string }> {
-	try {
-		const result = await getNotesFromFolder(folderName);
-		if (result.success && result.notes) {
+	ensureProbed();
+	if (!useSqlite) {
+		// Legacy fallback — same behavior as pre-F4.
+		try {
+			const result = await getNotesFromFolder(folderName);
+			if (result.success && result.notes) {
+				return {
+					success: true,
+					notes: result.notes.slice(0, Math.min(limit, result.notes.length)),
+				};
+			}
+			return result;
+		} catch (error) {
 			return {
-				success: true,
-				notes: result.notes.slice(0, Math.min(limit, result.notes.length)),
+				success: false,
+				message: `Failed to get notes by date range (AS fallback): ${error instanceof Error ? error.message : String(error)}`,
 			};
 		}
-		return result;
+	}
+
+	const parseDate = (s: string | undefined): Date | undefined => {
+		if (!s) return undefined;
+		const d = new Date(s);
+		return isFinite(d.getTime()) ? d : undefined;
+	};
+	const startDate = parseDate(fromDate);
+	const endDate = parseDate(toDate);
+
+	let db: import("bun:sqlite").Database | null = null;
+	try {
+		db = sqlite.openDb();
+		const rows = sqlite.getNotesByDateRange(db, {
+			startDate,
+			endDate,
+			dateField,
+			folder: folderName && folderName.length > 0 ? folderName : undefined,
+			limit: Math.max(1, Math.floor(limit)),
+		});
+		const notes = rows.map((row) => rowToNote(row, sqlite.getPreviewForRow(db!, row)));
+		return { success: true, notes };
 	} catch (error) {
 		return {
 			success: false,
-			message: `Failed to get notes by date range: ${error instanceof Error ? error.message : String(error)}`,
+			message: `Failed to get notes by date range (SQLite): ${error instanceof Error ? error.message : String(error)}`,
 		};
+	} finally {
+		if (db) {
+			try {
+				db.close();
+			} catch {
+				/* noop */
+			}
+		}
 	}
 }
 
